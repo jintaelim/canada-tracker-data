@@ -24,6 +24,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: 수집 실패해도 이전 데이터를 유지하는지 확인
+        run: python -m unittest test_collect.py
       - name: 처리기간 수집
         run: python collect.py site
       - uses: actions/upload-pages-artifact@v3
