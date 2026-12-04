@@ -3,16 +3,23 @@
 IRCC·ESDC 공식 페이지에서 처리기간을 가져와 앱이 읽는 JSON 한 개로 정리한다.
 개인 정보는 다루지 않는다. 표준 라이브러리만 사용 (GitHub Actions에서 바로 실행).
 
-사용: python3 collector/collect.py [출력 폴더] [--from-dir 내려받은_파일_폴더]
-     (기본 출력: collector/public)
-     --from-dir: 이미 내려받은 공식 파일로 정리만 한다 (ptime.json / flpt.json / lmia.html)
+사용: python3 collect.py [출력 폴더] [--from-dir 내려받은_파일_폴더]
+     (기본 출력: public)
+     --from-dir: 이미 내려받은 공식 파일로 정리만 한다.
+       이전 배포본은 previous-data.json / previous-news.json / history.json.
+
+어떤 출처를 못 받아도(시간 초과 포함) 그 출처의 이전 값을 유지하고,
+받은 출처만 갈아끼운 뒤 정상 종료한다. 이미 배포된 파일을 읽지 못하거나
+유지할 처리기간이 하나도 없으면 빈 결과는 올리지 않고 실패한다.
 """
+import copy
 import datetime as dt
 import html
 import json
 import re
 import shutil
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -20,8 +27,19 @@ from pathlib import Path
 IRCC_PTIME = "https://www.canada.ca/content/dam/ircc/documents/json/data-ptime-non-country-en.json"
 IRCC_PTIME_COUNTRY = "https://www.canada.ca/content/dam/ircc/documents/json/data-ptime-en.json"
 IRCC_COUNTRY_NAMES = "https://www.canada.ca/content/dam/ircc/documents/json/data-country-name-en.json"
-# 지난번에 올린 처리기간 기록. 사이트는 매번 통째로 바뀌므로 먼저 받아 와서 이어 쓴다
+# 지난번에 올린 파일. 사이트는 매번 통째로 바뀌므로 먼저 받아 와서 이어 쓴다.
+# 어떤 출처를 못 받으면 여기 있던 값을 그대로 다시 올린다.
 HISTORY_URL = "https://jintaelim.github.io/canada-tracker-data/v1/history.json"
+DATA_URL = "https://jintaelim.github.io/canada-tracker-data/v1/data.json"
+NEWS_URL = "https://jintaelim.github.io/canada-tracker-data/v1/news.json"
+# 배포본은 CDN에 짧게 캐시된다. 같은 날 다시 돌릴 때 방금 올린 파일을 읽게 한다.
+PUBLISHED_URLS = {HISTORY_URL, DATA_URL, NEWS_URL}
+
+# GitHub 호스트 러너에서는 www.canada.ca 가 연결만 되고 본문을 안 주는 경우가 있다.
+# 한 주소에 60초씩 매달리지 않는다. 정상 응답은 1초 안쪽이다. 시도 2번 × 10초 + 대기 1초.
+FETCH_TIMEOUT = 10
+FETCH_ATTEMPTS = 2
+FETCH_BACKOFF = 1
 IRCC_FLPT = "https://www.canada.ca/content/dam/ircc/documents/json/flpt-en.json"
 ESDC_LMIA = "https://www.canada.ca/en/employment-social-development/services/foreign-workers/labour-market-impact-assessment-processing-times.html"
 IRCC_EE = "https://www.canada.ca/content/dam/ircc/documents/json/ee_rounds_123_en.json"
@@ -94,21 +112,139 @@ LOCAL_FILES = {
     IRB_RPD.format(year=2025): "rpd2025.html", IRB_RPD.format(year=2026): "rpd2026.html",
     GC_NEWS.format(dept=NEWS_DEPTS["IRCC"]): "news-ircc.xml",
     IRCC_PTIME_COUNTRY: "country.json", IRCC_COUNTRY_NAMES: "country-names.json", HISTORY_URL: "history.json",
+    DATA_URL: "previous-data.json", NEWS_URL: "previous-news.json",
 }
+
+
+def _retryable(err: BaseException) -> bool:
+    if isinstance(err, FileNotFoundError):
+        return False
+    if isinstance(err, urllib.error.HTTPError):
+        return 500 <= err.code <= 599
+    return isinstance(err, (TimeoutError, urllib.error.URLError, ConnectionError, OSError))
 
 
 def fetch(url: str) -> str:
     if LOCAL_DIR:
-        f = LOCAL_DIR / LOCAL_FILES[url]
-        if not f.exists():
-            raise FileNotFoundError(f)
+        name = LOCAL_FILES.get(url)
+        f = LOCAL_DIR / name if name else None
+        if f is None or not f.exists():
+            raise FileNotFoundError(name or url)
         return f.read_text(encoding="utf-8-sig", errors="replace")
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "canada-tracker-collector/1.0 (public processing-time collector)",
-        "Accept": "application/json, text/html",
-    })
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return r.read().decode("utf-8-sig", errors="replace")
+    request_url = url
+    if url in PUBLISHED_URLS:
+        request_url = f"{url}?cb={int(time.time())}"
+    last = None
+    for attempt in range(1, FETCH_ATTEMPTS + 1):
+        req = urllib.request.Request(request_url, headers={
+            "User-Agent": "canada-tracker-collector/1.0 (public processing-time collector)",
+            "Accept": "application/json, text/html",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as r:
+                return r.read().decode("utf-8-sig", errors="replace")
+        except Exception as e:  # noqa: BLE001
+            last = e
+            if attempt >= FETCH_ATTEMPTS or not _retryable(e):
+                raise
+            print(f"재시도 {attempt}/{FETCH_ATTEMPTS - 1} {url}: {type(e).__name__}: {e}")
+            time.sleep(FETCH_BACKOFF)
+    raise last
+
+
+def now_iso():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _note(msg: str, *, error=False):
+    kind = "ERROR" if error else "WARNING"
+    print(f"{kind}: {msg}")
+    flat = msg.replace("\r", " ").replace("\n", " ").replace("%", "%25")
+    print(f"::{'error' if error else 'warning'}::{flat}")
+
+
+def load_published(url: str):
+    """이미 올려 둔 JSON. 아직 없으면 None. 그 외 오류는 실행을 멈추게 올린다."""
+    try:
+        return json.loads(fetch(url))
+    except FileNotFoundError:
+        return None
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def fetch_result(key, baseline, *, ok, kept, error=None, status_is_entry=False):
+    """출처별 수집 결과. lastSuccessAt 은 그 값을 실제로 받아 온 시각."""
+    now = now_iso()
+    raw = (baseline or {}).get("fetchStatus") or {}
+    prev = raw if status_is_entry else (raw.get(key) or {})
+    if ok:
+        last = now
+    else:
+        last = prev.get("lastSuccessAt")
+        if not last and kept and baseline is not None:
+            last = baseline.get("generatedAt")
+    entry = {
+        "ok": ok,
+        "attemptedAt": now,
+        "lastSuccessAt": last,
+        "keptPrevious": (not ok) and kept,
+    }
+    if error is not None:
+        entry["error"] = f"{type(error).__name__}: {error}"[:300]
+    return entry
+
+
+def stamp_source(source, entry):
+    if not source:
+        return source
+    source["fetchedAt"] = entry["lastSuccessAt"]
+    source["stale"] = not entry["ok"]
+    return source
+
+
+def _run(key, label, baseline, produce, keep, *, status_is_entry=False):
+    """성공하면 produce() 값, 실패하면 keep() (없으면 None) 과 상태."""
+    try:
+        value = produce()
+    except Exception as e:  # noqa: BLE001
+        kept = keep()
+        entry = fetch_result(key, baseline, ok=False, kept=kept is not None, error=e, status_is_entry=status_is_entry)
+        last = entry["lastSuccessAt"] or "없음"
+        action = "이전 데이터를 유지합니다" if entry["keptPrevious"] else "이전 데이터가 없어 이번 결과에서 빠집니다"
+        _note(f"{label} 수집 실패 — {action} (마지막 성공 {last}): {entry['error']}")
+        return kept, entry
+    entry = fetch_result(key, baseline, ok=True, kept=False, status_is_entry=status_is_entry)
+    print(f"{label} 수집 완료")
+    return value, entry
+
+
+def _keep_named(previous, source_name, *extra_keys):
+    """이전 programs 와 extra 키, source 객체. 빠지면 None."""
+    if not previous:
+        return None
+    programs = {
+        k: copy.deepcopy(v)
+        for k, v in (previous.get("programs") or {}).items()
+        if v.get("source") == source_name
+    }
+    srcs = previous.get("sources") or {}
+    if not programs or source_name not in srcs:
+        return None
+    extras = []
+    for key in extra_keys:
+        if key not in previous:
+            return None
+        extras.append(copy.deepcopy(previous[key]))
+    return (programs, *extras, copy.deepcopy(srcs[source_name]))
+
+
+def _keep_pair(previous, data_key, source_key):
+    if not previous or data_key not in previous or source_key not in (previous.get("sources") or {}):
+        return None
+    return copy.deepcopy(previous[data_key]), copy.deepcopy(previous["sources"][source_key])
 
 
 def to_days(text: str):
@@ -125,15 +261,19 @@ def to_int(text: str):
     return int(m.group(1).replace(",", "")) if m else None
 
 
-def collect_ircc():
+def collect_ptime():
     ptime = json.loads(fetch(IRCC_PTIME))
-    flpt = json.loads(fetch(IRCC_FLPT))
-    programs, wait = {}, {}
-
+    programs = {}
     for key, (group, item) in PTIME_PROGRAMS.items():
         text = ptime.get(group, {}).get(item)
         programs[key] = {"text": text, "days": to_days(text), "source": "ircc_ptime"}
+    source = {"label": "IRCC 처리기간", "url": IRCC_TOOL, "updated": ptime["default-update"]["lastupdated"]}
+    return programs, source
 
+
+def collect_flpt():
+    flpt = json.loads(fetch(IRCC_FLPT))
+    programs, wait = {}, {}
     current, waits, ahead = flpt["current-flpt"], flpt["wait-times"], flpt["people-ahead"]
     for key, fk in FLPT_PROGRAMS.items():
         text = current.get(fk)
@@ -147,12 +287,8 @@ def collect_ircc():
             }
             for m in months
         }
-
-    sources = {
-        "ircc_ptime": {"label": "IRCC 처리기간", "url": IRCC_TOOL, "updated": ptime["default-update"]["lastupdated"]},
-        "ircc_flpt": {"label": "IRCC 예상 처리기간", "url": IRCC_TOOL, "updated": flpt["default-update"]["flpt_lastupdated"]},
-    }
-    return programs, wait, sources
+    source = {"label": "IRCC 예상 처리기간", "url": IRCC_TOOL, "updated": flpt["default-update"]["flpt_lastupdated"]}
+    return programs, wait, source
 
 
 MONTHS = ["january", "february", "march", "april", "may", "june", "july",
@@ -207,14 +343,7 @@ def series_points(programs, by_country, sources):
 
 def load_history():
     """지난번 기록. 처음이면(파일 없음) 빈 기록, 받다가 실패하면 멈춘다 (기록이 지워지지 않게)."""
-    try:
-        return json.loads(fetch(HISTORY_URL)).get("series", {})
-    except FileNotFoundError:
-        return {}
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return {}
-        raise
+    return (load_published(HISTORY_URL) or {}).get("series", {})
 
 
 def update_history(series, points):
@@ -297,11 +426,7 @@ def collect_news(today: dt.date):
     since = today - dt.timedelta(days=NEWS_DAYS)
     items = []
     for source, dept in NEWS_DEPTS.items():
-        try:
-            feed = ET.fromstring(fetch(GC_NEWS.format(dept=dept)))
-        except Exception as e:  # noqa: BLE001
-            print(f"{source} 뉴스 수집 실패: {e}")
-            continue
+        feed = ET.fromstring(fetch(GC_NEWS.format(dept=dept)))
         for e in feed.findall("a:entry", ns):
             kind = (e.find("a:category", ns).get("term") if e.find("a:category", ns) is not None else "").lower()
             if kind == "media advisories":
@@ -359,66 +484,164 @@ def collect_ee():
     return {"rounds": out}, source
 
 
-def main():
+def _keep_countries(previous):
+    if not previous or "byCountry" not in previous or "countries" not in previous:
+        return None
+    if "ircc_ptime_country" not in (previous.get("sources") or {}):
+        return None
+    return (
+        copy.deepcopy(previous["byCountry"]),
+        copy.deepcopy(previous["countries"]),
+        copy.deepcopy(previous["sources"]["ircc_ptime_country"]),
+    )
+
+
+def _news_baseline(previous, previous_news):
+    """뉴스 파일에 상태가 있으면 그 파일. 없으면 그 파일의 generatedAt, 그것도 없으면 data.json."""
+    status = (previous_news or {}).get("fetchStatus") or {}
+    if "lastSuccessAt" in status or previous_news is not None:
+        return previous_news, "lastSuccessAt" in status
+    return previous, False
+
+
+def _apply_source(sources, key, source, status):
+    if source:
+        sources[key] = stamp_source(source, status)
+
+
+def main(argv=None):
     global LOCAL_DIR
-    args = sys.argv[1:]
+    saved_local = LOCAL_DIR
+    try:
+        return _main(argv)
+    finally:
+        LOCAL_DIR = saved_local
+
+
+def _main(argv=None):
+    global LOCAL_DIR
+    args = list(sys.argv[1:] if argv is None else argv)
+    LOCAL_DIR = None
     if "--from-dir" in args:
         i = args.index("--from-dir")
         LOCAL_DIR = Path(args[i + 1])
         del args[i:i + 2]
     out = Path(args[0]) if args else Path(__file__).parent / "public"
+
+    # 배포본을 못 읽으면 빈 사이트로 덮어쓰지 않는다.
+    try:
+        previous = load_published(DATA_URL)
+        previous_news = load_published(NEWS_URL)
+        history = load_history()
+    except Exception as e:  # noqa: BLE001
+        _note(f"이미 배포된 데이터를 받지 못해 파일을 쓰지 않습니다: {type(e).__name__}: {e}", error=True)
+        return 1
+
+    programs, sources, fetch_status = {}, {}, {}
+    wait, lmia = {}, None
+    ee = refugee = by_country = countries = None
+
+    ptime_value, ptime_status = _run(
+        "ircc_ptime", "IRCC 처리기간", previous, collect_ptime, lambda: _keep_named(previous, "ircc_ptime"),
+    )
+    fetch_status["ircc_ptime"] = ptime_status
+    if ptime_value:
+        got, source = ptime_value
+        programs.update(got)
+        _apply_source(sources, "ircc_ptime", source, ptime_status)
+
+    flpt_value, flpt_status = _run(
+        "ircc_flpt", "IRCC 예상 처리기간", previous, collect_flpt, lambda: _keep_named(previous, "ircc_flpt", "waitByMonth"),
+    )
+    fetch_status["ircc_flpt"] = flpt_status
+    if flpt_value:
+        got, wait, source = flpt_value
+        programs.update(got)
+        _apply_source(sources, "ircc_flpt", source, flpt_status)
+
+    lmia_value, lmia_status = _run(
+        "esdc_lmia", "ESDC LMIA", previous, collect_lmia, lambda: _keep_named(previous, "esdc_lmia", "lmia"),
+    )
+    fetch_status["esdc_lmia"] = lmia_status
+    if lmia_value:
+        got, lmia, source = lmia_value
+        programs.update(got)
+        _apply_source(sources, "esdc_lmia", source, lmia_status)
+
+    ee_value, ee_status = _run(
+        "ircc_ee", "Express Entry", previous, collect_ee, lambda: _keep_pair(previous, "expressEntry", "ircc_ee"),
+    )
+    fetch_status["ircc_ee"] = ee_status
+    if ee_value:
+        ee, source = ee_value
+        _apply_source(sources, "ircc_ee", source, ee_status)
+
+    country_value, country_status = _run(
+        "ircc_ptime_country", "국가별 처리기간", previous, collect_countries, lambda: _keep_countries(previous),
+    )
+    fetch_status["ircc_ptime_country"] = country_status
+    if country_value:
+        by_country, countries, source = country_value
+        _apply_source(sources, "ircc_ptime_country", source, country_status)
+
+    refugee_value, refugee_status = _run(
+        "irb_rpd", "IRB 통계", previous, lambda: collect_irb(dt.date.today()), lambda: _keep_pair(previous, "refugee", "irb_rpd"),
+    )
+    fetch_status["irb_rpd"] = refugee_status
+    if refugee_value:
+        refugee, source = refugee_value
+        _apply_source(sources, "irb_rpd", source, refugee_status)
+
+    news_base, news_entry = _news_baseline(previous, previous_news)
+    news_value, news_status = _run(
+        "news", "뉴스", news_base, lambda: collect_news(dt.date.today()),
+        lambda: copy.deepcopy(previous_news) if previous_news else None,
+        status_is_entry=news_entry,
+    )
+    fetch_status["news"] = news_status
+    if news_status["ok"]:
+        news_doc = {
+            "schemaVersion": 1,
+            "generatedAt": news_status["lastSuccessAt"],
+            "items": news_value,
+            "fetchStatus": news_status,
+        }
+    elif isinstance(news_value, dict):
+        news_doc = news_value
+        news_doc["fetchStatus"] = news_status
+    else:
+        news_doc = {
+            "schemaVersion": 1,
+            "generatedAt": news_status["attemptedAt"],
+            "items": [],
+            "fetchStatus": news_status,
+        }
+
+    if not programs:
+        _note("받은 처리기간도 없고 유지할 이전 처리기간도 없어 파일을 쓰지 않습니다.", error=True)
+        return 1
+
+    # 이번에 받아 온 출처만 기록에 반영한다. 유지한 값은 새 기록이 아니다.
+    fresh_programs = {k: v for k, v in programs.items() if (sources.get(v.get("source")) or {}).get("stale") is False}
+    fresh_countries = by_country if (sources.get("ircc_ptime_country") or {}).get("stale") is False else {}
+    added = update_history(history, series_points(fresh_programs, fresh_countries or {}, sources))
+
     (out / "v1").mkdir(parents=True, exist_ok=True)
-
-    programs, wait, sources = collect_ircc()
-    lmia_programs, lmia, lmia_source = collect_lmia()
-    programs.update(lmia_programs)
-    sources["esdc_lmia"] = lmia_source
-
-    # 초청 회차는 부가 정보라 실패해도 처리기간 갱신은 계속한다
-    try:
-        ee, ee_source = collect_ee()
-        sources["ircc_ee"] = ee_source
-    except Exception as e:  # noqa: BLE001
-        print(f"Express Entry 수집 실패: {e}")
-        ee = None
-
-    try:
-        by_country, countries, country_source = collect_countries()
-        sources["ircc_ptime_country"] = country_source
-    except Exception as e:  # noqa: BLE001
-        print(f"국가별 처리기간 수집 실패: {e}")
-        by_country, countries = None, None
-
-    # 난민 심사 통계도 부가 정보라 실패해도 계속한다
-    try:
-        refugee, refugee_source = collect_irb(dt.date.today())
-        sources["irb_rpd"] = refugee_source
-    except Exception as e:  # noqa: BLE001
-        print(f"IRB 통계 수집 실패: {e}")
-        refugee = None
-
-    news = collect_news(dt.date.today())
-    (out / "v1").mkdir(parents=True, exist_ok=True)
-    (out / "v1" / "news.json").write_text(json.dumps({
-        "schemaVersion": 1,
-        "generatedAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "items": news,
-    }, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"뉴스 {len(news)}건")
-
-    history = load_history()
-    added = update_history(history, series_points(programs, by_country or {}, sources))
+    (out / "v1" / "news.json").write_text(json.dumps(news_doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    print(f"뉴스 {len(news_doc.get('items') or [])}건")
     write_history(out, history)
 
     missing = [k for k, v in programs.items() if v["days"] is None]
     data = {
         "schemaVersion": 1,
-        "generatedAt": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generatedAt": now_iso(),
+        "fetchStatus": fetch_status,
         "sources": sources,
         "programs": programs,
-        "waitByMonth": wait,
-        "lmia": lmia,
+        "waitByMonth": wait or {},
     }
+    if lmia is not None:
+        data["lmia"] = lmia
     if ee:
         data["expressEntry"] = ee
     if refugee:
@@ -433,9 +656,12 @@ def main():
     rules = Path(__file__).parent / "deadline-rules.json"
     shutil.copy(rules, out / "v1" / "deadline-rules.json")
 
+    stale = [k for k, v in fetch_status.items() if not v["ok"]]
     print(f"history 계열 {len(history)} · 새 기록 {added}")
-    print(f"programs {len(programs)} · waitByMonth {sum(len(v) for v in wait.values())} · 값 없음 {missing or '없음'}")
+    print(f"programs {len(programs)} · waitByMonth {sum(len(v) for v in (wait or {}).values())} · 값 없음 {missing or '없음'}")
+    print(f"오래된 출처: {', '.join(stale) if stale else '없음'}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
